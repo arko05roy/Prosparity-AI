@@ -1,18 +1,6 @@
 import { NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
-
-// Create a Supabase client with the service role key
-// This allows us to bypass RLS policies for admin operations
-const supabaseAdmin = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL,
-  process.env.NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY,
-  {
-    auth: {
-      autoRefreshToken: false,
-      persistSession: false
-    }
-  }
-);
+import { createServerActionClient } from '@supabase/auth-helpers-nextjs';
+import { cookies } from 'next/headers';
 
 // Helper function to handle errors consistently
 const handleApiError = (error, message, status = 500) => {
@@ -27,6 +15,9 @@ const handleApiError = (error, message, status = 500) => {
 
 export async function POST(request) {
   try {
+    // Create authenticated Supabase client
+    const supabase = createServerActionClient({ cookies });
+    
     // Parse the request body
     let companyId;
     try {
@@ -47,21 +38,80 @@ export async function POST(request) {
 
     // Check if the company exists
     try {
-      const { data: company, error: companyError } = await supabaseAdmin
+      const { data: companies, error: companyError } = await supabase
         .from('companies')
-        .select('id')
+        .select('id, name, owner_id')
         .eq('id', companyId)
-        .single();
+        .limit(1);
 
       if (companyError) {
         throw companyError;
       }
 
-      if (!company) {
-        return NextResponse.json({
-          success: false,
-          message: 'Company not found'
-        }, { status: 404 });
+      if (!companies || companies.length === 0) {
+        // In development mode, try to create a dummy company
+        if (process.env.NODE_ENV === 'development') {
+          console.log('Development mode: Creating dummy company for ID:', companyId);
+          
+          try {
+            // Try to get authenticated user, but don't require it in development
+            let ownerId;
+            
+            try {
+              const { data, error: userError } = await supabase.auth.getUser();
+              
+              if (!userError && data?.user?.id) {
+                ownerId = data.user.id;
+                console.log('Using authenticated user as owner:', ownerId);
+              } else {
+                // Generate a development owner ID if no authenticated user
+                ownerId = '00000000-0000-0000-0000-000000000000';
+                console.log('No authenticated user found, using development owner ID');
+              }
+            } catch (authError) {
+              console.log('Auth error, using development owner ID:', authError);
+              ownerId = '00000000-0000-0000-0000-000000000000';
+            }
+            
+            // In development mode, use direct SQL query to bypass RLS
+            const { data: newCompany, error: createError } = await supabase.rpc(
+              'create_development_company',
+              { 
+                company_id: companyId,
+                owner_id: ownerId,
+                company_name: 'Development Company',
+                company_description: 'Automatically created development company'
+              }
+            );
+            
+            if (createError) {
+              console.error('Failed to create development company:', createError);
+              
+              // Fallback to local storage mode
+              return NextResponse.json({
+                success: true, // Return success with empty settings to trigger fallback
+                message: 'Using development fallback',
+                settings: { ai_instructions: '' },
+                fallback: true
+              });
+            }
+            
+            console.log('Created development company:', newCompany);
+          } catch (devError) {
+            console.error('Error in development company creation:', devError);
+            return NextResponse.json({
+              success: false,
+              message: 'Error creating development company',
+              details: devError.message
+            }, { status: 500 });
+          }
+        } else {
+          return NextResponse.json({
+            success: false,
+            message: 'Company not found',
+            details: `No company found with ID: ${companyId}`
+          }, { status: 404 });
+        }
       }
       
       console.log('Company found, checking for existing settings');
@@ -71,8 +121,34 @@ export async function POST(request) {
 
     // Use a transaction to safely check and create settings if needed
     try {
-      // First check if settings exist
-      const { data: existingSettings, error: checkError } = await supabaseAdmin
+      // Check if this is development mode
+      if (process.env.NODE_ENV === 'development') {
+        console.log('Development mode: Using direct RPC for settings');
+        // Use RPC to bypass RLS in development
+        const { data: settings, error: settingsError } = await supabase.rpc(
+          'init_company_settings',
+          { p_company_id: companyId }
+        );
+        
+        if (settingsError) {
+          console.error('Failed to initialize settings via RPC:', settingsError);
+          return NextResponse.json({
+            success: true, // Return success with empty settings to trigger fallback
+            message: 'Using development fallback',
+            settings: { ai_instructions: '' },
+            fallback: true
+          });
+        }
+        
+        return NextResponse.json({
+          success: true,
+          message: 'Settings initialized successfully via RPC',
+          settings
+        });
+      }
+      
+      // Normal flow for production - First check if settings exist
+      const { data: existingSettings, error: checkError } = await supabase
         .from('company_settings')
         .select('id, ai_instructions')
         .eq('company_id', companyId)
@@ -95,7 +171,7 @@ export async function POST(request) {
       console.log('No settings found, creating new settings record');
       
       // Create new settings if they don't exist
-      const { data: newSettings, error: createError } = await supabaseAdmin
+      const { data: newSettings, error: createError } = await supabase
         .from('company_settings')
         .insert({
           company_id: companyId,
